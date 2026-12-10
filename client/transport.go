@@ -152,7 +152,7 @@ func (t *PaymentTransport) RoundTrip(
 			cred.HeaderName, cred.HeaderValue,
 		)
 
-		resp, err := t.Base.RoundTrip(reqWithCred)
+		resp, err := t.send(reqWithCred)
 		if err != nil {
 			return nil, err
 		}
@@ -186,7 +186,7 @@ func (t *PaymentTransport) RoundTrip(
 	// If we don't have a challenge response yet, send an
 	// unauthenticated request.
 	if challengeResp == nil {
-		resp, err := t.Base.RoundTrip(req)
+		resp, err := t.send(req)
 		if err != nil {
 			return nil, err
 		}
@@ -237,7 +237,7 @@ func (t *PaymentTransport) RoundTrip(
 
 	// Re-issue the request to get a fresh 402 challenge. The
 	// original response may be stale after waiting for the lock.
-	freshResp, err := t.Base.RoundTrip(req)
+	freshResp, err := t.send(req)
 	if err != nil {
 		return nil, err
 	}
@@ -337,21 +337,33 @@ func (t *PaymentTransport) retryWithCredential(req *http.Request,
 	reqWithCred := req.Clone(req.Context())
 	reqWithCred.Header.Set(cred.HeaderName, cred.HeaderValue)
 
-	// Defensive: explicitly reset the body from GetBody even
-	// though Clone also calls it. This ensures the body is fresh
-	// regardless of whether Clone's internals change in future Go
-	// versions.
-	if req.GetBody != nil {
-		body, err := req.GetBody()
-		if err != nil {
-			return nil, fmt.Errorf("failed to get request "+
-				"body: %w", err)
-		}
+	return t.send(reqWithCred)
+}
 
-		reqWithCred.Body = body
+// send issues the request on the base transport with a fresh body.
+// RoundTrip sends the same request up to three times (challenge, fresh
+// challenge, paid retry), and Clone shares the body reader rather than
+// calling GetBody, so every attempt has to start from GetBody. Without
+// this, the HTTP/2 transport sends the declared Content-Length followed
+// by an empty body, which servers reject with a 400.
+//
+//nolint:whitespace,wsl_v5
+func (t *PaymentTransport) send(req *http.Request) (*http.Response,
+	error) {
+
+	if req.GetBody == nil {
+		return t.Base.RoundTrip(req)
 	}
 
-	return t.Base.RoundTrip(reqWithCred)
+	body, err := req.GetBody()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get request body: %w", err)
+	}
+
+	fresh := req.Clone(req.Context())
+	fresh.Body = body
+
+	return t.Base.RoundTrip(fresh)
 }
 
 // enrichEvent updates the event recorded during payment with HTTP
